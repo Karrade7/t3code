@@ -624,8 +624,7 @@ const runRepoScript = Effect.fn("dev-runner.runRepoScript")(function* (
 
 /**
  * The first start in a worktree seeds its empty database from a small live database,
- * builds the native resource monitor, and warms the web dependency cache. Each step
- * checks for its own output, so later starts skip it.
+ * builds the native resource monitor, and warms the web dependency cache.
  */
 const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (input: {
   readonly mode: DevMode;
@@ -681,16 +680,34 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
   // checkout or worktree does not have yet.
   if (input.mode !== "dev:web") {
     const crate = path.join(repoRoot, "native/resource-monitor");
-    const binary =
-      (yield* HostProcess.Platform) === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+    const platform = yield* HostProcess.Platform;
+    const binary = platform === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+    // The resolver prefers the target-specific release binary. Let Cargo check its
+    // fingerprints on each macOS backend start so upgrades pick up native cleanup changes.
+    const macTarget =
+      platform === "darwin"
+        ? (yield* HostProcess.Architecture) === "arm64"
+          ? "aarch64-apple-darwin"
+          : "x86_64-apple-darwin"
+        : undefined;
     if (
-      !(yield* exists(path.join(crate, "target/release", binary))) &&
-      !(yield* exists(path.join(crate, "target/debug", binary)))
+      macTarget !== undefined ||
+      (!(yield* exists(path.join(crate, "target/release", binary))) &&
+        !(yield* exists(path.join(crate, "target/debug", binary))))
     ) {
-      yield* Effect.logInfo("[dev-runner] building the resource monitor (first start only).");
+      yield* Effect.logInfo("[dev-runner] checking the resource monitor build.");
       const exitCode = yield* ChildProcess.make(
         "cargo",
-        ["build", "--locked", "--release", "--manifest-path", path.join(crate, "Cargo.toml")],
+        [
+          "build",
+          "--locked",
+          "--release",
+          "--manifest-path",
+          path.join(crate, "Cargo.toml"),
+          ...(macTarget === undefined
+            ? []
+            : ["--target", macTarget, "--target-dir", path.join(crate, "target")]),
+        ],
         {
           cwd: repoRoot,
           stdin: "ignore",
@@ -706,7 +723,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
       );
       if (exitCode !== 0) {
         yield* Effect.logWarning(
-          "[dev-runner] could not build the resource monitor; starting without process telemetry. Install Rust and run `vp run build:resource-monitor`.",
+          "[dev-runner] could not build the resource monitor; process telemetry and command cleanup may be unavailable. Install Rust and run `vp run build:resource-monitor`.",
         );
       }
     }
