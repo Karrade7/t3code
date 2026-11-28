@@ -181,8 +181,23 @@ const resolveResourceMonitorPath = Effect.fn(
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
   const binaryName = resourceMonitorBinaryName(environment.platform);
+  const macTarget =
+    environment.platform === "darwin"
+      ? HostProcess.macosRustTarget(environment.processArch)
+      : undefined;
   const candidates = environment.isDevelopment
     ? [
+        ...(macTarget === undefined
+          ? []
+          : [
+              environment.path.join(
+                environment.rootDir,
+                "native/resource-monitor/target",
+                macTarget,
+                "release",
+                binaryName,
+              ),
+            ]),
         environment.path.join(
           environment.rootDir,
           "native/resource-monitor/target/release",

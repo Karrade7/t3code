@@ -986,6 +986,53 @@ describe("DesktopBackendConfiguration", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.effect(
+    "boots macOS development with the refreshed helper when a generic release already exists",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-backend-config-test-",
+        });
+        const targetDir = path.join(baseDir, "native/resource-monitor/target");
+        const monitorPath = path.join(
+          targetDir,
+          "aarch64-apple-darwin/release/t3-resource-monitor",
+        );
+        const stale = path.join(targetDir, "release/t3-resource-monitor");
+        for (const file of [monitorPath, stale]) {
+          yield* fileSystem.makeDirectory(path.dirname(file), { recursive: true });
+          yield* fileSystem.writeFileString(file, "");
+        }
+
+        yield* Effect.gen(function* () {
+          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+          const config = yield* configuration.resolvePrimary;
+          assert.equal(config.bootstrap.resourceMonitorPath, monitorPath);
+          assert.equal(config.bootstrap.desktopTelemetryFd, 4);
+          assert.equal(config.bootstrap.desktopTelemetryControlFd, 5);
+        }).pipe(
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(layerServerExposure),
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(DesktopWslServerTree.layerTest()),
+              Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+              Layer.provideMerge(
+                layerEnvironment(baseDir, {
+                  dirname: path.join(baseDir, "apps/desktop/dist-electron"),
+                  isPackaged: false,
+                  processArch: "arm64",
+                  devServerUrl: "http://localhost:5173",
+                }),
+              ),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("prefers the external packaged resource monitor over the copy inside the asar", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

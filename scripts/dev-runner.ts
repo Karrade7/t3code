@@ -686,9 +686,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
     // fingerprints on each macOS backend start so upgrades pick up native cleanup changes.
     const macTarget =
       platform === "darwin"
-        ? (yield* HostProcess.Architecture) === "arm64"
-          ? "aarch64-apple-darwin"
-          : "x86_64-apple-darwin"
+        ? HostProcess.macosRustTarget(yield* HostProcess.Architecture)
         : undefined;
     if (
       macTarget !== undefined ||
@@ -724,6 +722,14 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
       if (exitCode !== 0) {
         yield* Effect.logWarning(
           "[dev-runner] could not build the resource monitor; process telemetry and command cleanup may be unavailable. Install Rust and run `vp run build:resource-monitor`.",
+        );
+      } else if (macTarget !== undefined) {
+        input.env.T3CODE_RESOURCE_MONITOR_PATH ??= path.join(
+          crate,
+          "target",
+          macTarget,
+          "release",
+          binary,
         );
       }
     }

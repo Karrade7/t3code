@@ -81,11 +81,7 @@ function resourceMonitorRustTarget(
   linuxLibc?: typeof HostProcess.LinuxLibc.Service,
 ): string | undefined {
   if (platform === "darwin") {
-    return architecture === "arm64"
-      ? "aarch64-apple-darwin"
-      : architecture === "x64"
-        ? "x86_64-apple-darwin"
-        : undefined;
+    return HostProcess.macosRustTarget(architecture);
   }
   if (platform === "linux") {
     if (linuxLibc !== "gnu") {
