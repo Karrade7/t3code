@@ -232,9 +232,9 @@ const make = Effect.gen(function* () {
         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.worker_run_id
         LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = a.message_id
         WHERE a.fleet_id = ${input.fleetId} AND leader.thread_id = ${input.leaderThreadId}
-          AND (a.message_id IN (SELECT value FROM json_each(${JSON.stringify(input.messageIds)}))
+          AND (a.message_id IN ${sql.in(input.messageIds)}
             OR (a.message_id GLOB 'message:mcp:*' AND substr(a.message_id, -length(${input.legacySendSuffix})) = ${input.legacySendSuffix}
-                AND a.worker_thread_id IN (SELECT value FROM json_each(${JSON.stringify(input.previousWorkerThreads)}))))
+                AND a.worker_thread_id IN ${sql.in(input.previousWorkerThreads)}))
         ORDER BY a.assigned_at LIMIT 1
       `;
       return accepted;
