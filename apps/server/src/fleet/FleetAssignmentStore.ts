@@ -6,6 +6,7 @@ import type {
   OrchestrationV2StoredEvent,
   ThreadId,
 } from "@t3tools/contracts";
+import { assignmentTaskHash } from "./assignmentTaskHash.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -46,9 +47,9 @@ export const recordFleetAssignments = Effect.fn("FleetAssignments.record")(funct
     // The run's original input identifies an assignment; steering only joins existing work.
     const expected = message.id === intent?.messageId ? intent : undefined;
     const rows = yield* sql`
-      INSERT INTO fleet_assignments (message_id, fleet_id, leader_thread_id, worker_thread_id, worker_run_id, worker_name, assigned_at, wake_requested)
+      INSERT INTO fleet_assignments (message_id, fleet_id, leader_thread_id, worker_thread_id, worker_run_id, worker_name, assigned_at, wake_requested, original_task_hash)
       SELECT ${message.id}, fleet.fleet_id, leader.thread_id, worker.thread_id, run.run_id,
-             json_extract(worker_role.value, '$.name'), run.requested_at, ${expected?.wakeLeader ? 1 : 0}
+             json_extract(worker_role.value, '$.name'), run.requested_at, ${expected?.wakeLeader ? 1 : 0}, ${assignmentTaskHash(message.text)}
       FROM fleet_thread_bindings leader
       JOIN fleet_thread_bindings worker ON worker.fleet_id = leader.fleet_id
       JOIN fleet_registry fleet ON fleet.fleet_id = leader.fleet_id

@@ -46,7 +46,7 @@ interface AcceptedAssignment {
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly status: OrchestrationV2RunStatus | null;
-  readonly text: string | null;
+  readonly originalTaskHash: string | null;
   readonly worktreeBase: string | null;
   readonly wakeRequested: number;
   readonly delivery: "started" | "queued";
@@ -219,12 +219,7 @@ const make = Effect.gen(function* () {
     function* (input: AssignmentLookup) {
       const [accepted] = yield* sql<AcceptedAssignment>`
         SELECT a.message_id AS messageId, a.worker_thread_id AS threadId, a.worker_run_id AS runId,
-               r.status,
-               (SELECT json_extract(e.payload_json, '$.text') FROM orchestration_events e
-                WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
-                  AND e.stream_id = a.worker_thread_id AND e.event_type = 'message.updated'
-                  AND json_extract(e.payload_json, '$.id') = a.message_id
-                ORDER BY e.sequence LIMIT 1) AS text,
+               r.status, a.original_task_hash AS originalTaskHash,
                json_extract(r.payload_json, '$.workspacePreparation.baseRef') AS worktreeBase,
                a.wake_requested AS wakeRequested,
                CASE WHEN json_extract(r.payload_json, '$.workspacePreparation') IS NULL AND EXISTS

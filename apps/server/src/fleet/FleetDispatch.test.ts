@@ -19,6 +19,7 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import { assignmentTaskHash } from "./assignmentTaskHash.ts";
 import { CurrentFleetDispatch } from "./FleetAssignmentStore.ts";
 import { assignFleetWork } from "./FleetDispatch.ts";
 import * as FleetService from "./FleetService.ts";
@@ -209,7 +210,7 @@ it.effect("returns both original assignments after the worker releases its chat"
             threadId: worker,
             runId,
             status: "completed" as const,
-            text: "Continue",
+            originalTaskHash: assignmentTaskHash("Continue"),
             worktreeBase: worktreeBase ?? null,
             wakeRequested: 0,
             delivery: "queued" as const,

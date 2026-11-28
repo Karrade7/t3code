@@ -21,6 +21,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { assignmentTaskHash } from "./assignmentTaskHash.ts";
 import { CurrentFleetDispatch } from "./FleetAssignmentStore.ts";
 import { deliverReadyResults } from "./FleetResultDelivery.ts";
 import * as FleetService from "./FleetService.ts";
@@ -254,6 +255,9 @@ it.effect("holds a finished result through rollover and publishes it once to the
         },
       ],
     });
+    // Compaction can discard every message event while retaining the edited projection and assignment.
+    yield* sql`DELETE FROM orchestration_events WHERE stream_id = ${worker} AND event_type = 'message.updated'
+      AND json_extract(payload_json, '$.id') = ${interruptedMessage}`;
     const original = yield* fleets.findAssignment({
       fleetId,
       leaderThreadId: leader,
@@ -261,7 +265,7 @@ it.effect("holds a finished result through rollover and publishes it once to the
       previousWorkerThreads: [worker],
       legacySendSuffix: ":missing",
     });
-    assert.equal(original?.text, "");
+    assert.equal(original?.originalTaskHash, assignmentTaskHash(""));
     const first = yield* readAsLeader(leader);
     assert.equal(first?.assignments[0]?.workerRunId, interruptedRun);
     assert.equal(first?.assignments[0]?.status, "interrupted");

@@ -13,6 +13,7 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import { readCaller } from "../mcp/threadAccess.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import { assignmentTaskHash } from "./assignmentTaskHash.ts";
 import { CurrentFleetDispatch } from "./FleetAssignmentStore.ts";
 import * as FleetService from "./FleetService.ts";
 
@@ -95,7 +96,9 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
   if (accepted !== undefined) {
     if (
       accepted.status === null ||
-      accepted.text !== input.task ||
+      // Older compacted receipts can identify the original run even when its text is gone.
+      (accepted.originalTaskHash !== null &&
+        accepted.originalTaskHash !== assignmentTaskHash(input.task)) ||
       accepted.worktreeBase !== (input.worktreeBase ?? null) ||
       Boolean(accepted.wakeRequested) !== (input.wakeLeader === true)
     )

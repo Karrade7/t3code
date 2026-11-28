@@ -134,6 +134,7 @@ import Migration0120 from "./Migrations/120_FleetRegistry.ts";
 import Migration0121 from "./Migrations/121_FleetAssignments.ts";
 import Migration0122 from "./Migrations/122_FleetAssignmentHistory.ts";
 import Migration0123 from "./Migrations/123_FleetCompletionWakes.ts";
+import Migration0124 from "./Migrations/124_FleetAssignmentTaskHash.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -260,6 +261,7 @@ const migrationEntries = [
   [121, "FleetAssignments", Migration0121],
   [122, "FleetAssignmentHistory", Migration0122],
   [123, "FleetCompletionWakes", Migration0123],
+  [124, "FleetAssignmentTaskHash", Migration0124],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
