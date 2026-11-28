@@ -1,11 +1,36 @@
-import type { MessageId, OrchestrationV2StoredEvent, ThreadId } from "@t3tools/contracts";
+import type {
+  CommandId,
+  FleetId,
+  FleetRoleId,
+  MessageId,
+  OrchestrationV2StoredEvent,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
+
+interface FleetDispatchIntent {
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+  readonly fleetId: FleetId;
+  readonly coordinatorEpoch: number;
+  readonly workerRoleId: FleetRoleId;
+  readonly generation: number;
+  readonly wakeLeader: boolean;
+}
+
+export const CurrentFleetDispatch = Context.Reference<FleetDispatchIntent | undefined>(
+  "t3/fleet/CurrentFleetDispatch",
+  { defaultValue: () => undefined },
+);
 
 export const recordFleetAssignments = Effect.fn("FleetAssignments.record")(function* (
   sql: SqlClient.SqlClient,
   events: readonly OrchestrationV2StoredEvent[],
+  intent?: FleetDispatchIntent,
 ) {
+  let accepted = false;
   for (const { event } of events) {
     if (event.type !== "message.updated") continue;
     const message = event.payload;
@@ -19,10 +44,11 @@ export const recordFleetAssignments = Effect.fn("FleetAssignments.record")(funct
     )
       continue;
     // The run's original input identifies an assignment; steering only joins existing work.
-    yield* sql`
-      INSERT INTO fleet_assignments (message_id, fleet_id, leader_thread_id, worker_thread_id, worker_run_id, worker_name, assigned_at)
+    const expected = message.id === intent?.messageId ? intent : undefined;
+    const rows = yield* sql`
+      INSERT INTO fleet_assignments (message_id, fleet_id, leader_thread_id, worker_thread_id, worker_run_id, worker_name, assigned_at, wake_requested)
       SELECT ${message.id}, fleet.fleet_id, leader.thread_id, worker.thread_id, run.run_id,
-             json_extract(worker_role.value, '$.name'), run.requested_at
+             json_extract(worker_role.value, '$.name'), run.requested_at, ${expected?.wakeLeader ? 1 : 0}
       FROM fleet_thread_bindings leader
       JOIN fleet_thread_bindings worker ON worker.fleet_id = leader.fleet_id
       JOIN fleet_registry fleet ON fleet.fleet_id = leader.fleet_id
@@ -38,9 +64,25 @@ export const recordFleetAssignments = Effect.fn("FleetAssignments.record")(funct
         AND json_extract(leader_role.value, '$.lifecycle') = 'active'
         AND json_extract(worker_role.value, '$.kind') = 'worker'
         AND json_extract(worker_role.value, '$.lifecycle') = 'active'
+        ${
+          expected === undefined
+            ? sql` `
+            : sql`
+          AND fleet.fleet_id = ${expected.fleetId}
+          AND worker.role_id = ${expected.workerRoleId}
+          AND json_extract(fleet.payload_json, '$.coordinatorEpoch') = ${expected.coordinatorEpoch}
+          AND json_extract(worker_role.value, '$.currentGeneration') = ${expected.generation}
+          AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t
+                      WHERE t.thread_id = worker.thread_id AND t.project_id = fleet.project_id
+                        AND t.deleted_at IS NULL AND t.archived_at IS NULL)
+        `
+        }
       ON CONFLICT (message_id) DO NOTHING
+      RETURNING message_id
     `;
+    if (expected !== undefined && rows.length === 1) accepted = true;
   }
+  return intent === undefined || accepted;
 });
 
 export const claimFleetResult = Effect.fn("FleetAssignments.claimResult")(function* (

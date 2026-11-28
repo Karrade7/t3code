@@ -17,6 +17,8 @@ import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import { CurrentFleetDispatch } from "./FleetAssignmentStore.ts";
 import { assignFleetWork } from "./FleetDispatch.ts";
 import * as FleetService from "./FleetService.ts";
 
@@ -95,6 +97,7 @@ const fixture = (binding: FleetSnapshot) => {
   const sends: Parameters<
     OrchestratorMcpService.OrchestratorMcpService["Service"]["sendToThread"]
   >[1][] = [];
+  const ids: string[] = [];
   const layer = Layer.mergeAll(
     Layer.succeed(McpInvocationContext.McpInvocationContext, scope),
     Layer.mock(FleetService.FleetService)({ read: () => Effect.succeed(binding) }),
@@ -103,8 +106,16 @@ const fixture = (binding: FleetSnapshot) => {
       getThreadShell: () => Effect.succeed(liveThreadShell(leader)),
     }),
     Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
-      sendToThread: (_scope, input) =>
-        Effect.sync(() => {
+      sendToThread: (_scope, input, assignedIds) =>
+        Effect.gen(function* () {
+          const limit = yield* DispatchModeLimit;
+          const intent = yield* CurrentFleetDispatch;
+          assert.equal(limit?.runtimeMode, liveThreadShell(leader).runtimeMode);
+          assert.equal(limit?.interactionMode, liveThreadShell(leader).interactionMode);
+          assert.equal(assignedIds?.commandId, intent?.commandId);
+          assert.equal(assignedIds?.messageId, intent?.messageId);
+          assert.isDefined(assignedIds);
+          ids.push(assignedIds!.commandId);
           sends.push(input);
           return {
             threadId: input.threadId,
@@ -116,7 +127,7 @@ const fixture = (binding: FleetSnapshot) => {
         }),
     }),
   );
-  return { layer, sends };
+  return { layer, sends, ids };
 };
 
 it.effect("queues successive assignments in the same named worker chat", () => {
@@ -140,6 +151,27 @@ it.effect("queues successive assignments in the same named worker chat", () => {
       ],
     );
     assert.notEqual(sends[0]?.clientRequestId, sends[1]?.clientRequestId);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("reuses the assignment receipt across leader provider sessions", () => {
+  const { layer, ids } = fixture(snapshot);
+  return Effect.gen(function* () {
+    const send = assignFleetWork({
+      worker: "author-role",
+      task: "Continue",
+      clientRequestId: "retry",
+    });
+    yield* send;
+    yield* send.pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        ...scope,
+        requestNamespace: "reconnected",
+        thread: { ...scope.thread, providerSessionId: "next-session" },
+      }),
+    );
+    assert.equal(ids.length, 2);
+    assert.equal(ids[0], ids[1]);
   }).pipe(Effect.provide(layer));
 });
 

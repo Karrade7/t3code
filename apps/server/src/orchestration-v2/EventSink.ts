@@ -30,6 +30,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import {
+  CurrentFleetDispatch,
   claimFleetResult,
   claimFleetWake,
   recordFleetAssignments,
@@ -460,11 +461,27 @@ const layerBase: Layer.Layer<
 
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-      Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
+      Effect.fnUntraced(function* (
+        storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
+        commandId?: CommandId,
+      ) {
         yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
           concurrency: 1,
         });
-        yield* recordFleetAssignments(sql, storedEvents);
+        const dispatch = commandId === undefined ? undefined : yield* CurrentFleetDispatch;
+        if (
+          !(yield* recordFleetAssignments(
+            sql,
+            storedEvents,
+            dispatch?.commandId === commandId ? dispatch : undefined,
+          ))
+        ) {
+          return yield* new EventSinkWriteError({
+            commandId,
+            eventCount: storedEvents.length,
+            cause: "The fleet attachment or role changed before the assignment was accepted.",
+          });
+        }
         const sequence = storedEvents.at(-1)?.sequence;
         if (sequence !== undefined) {
           const batch = yield* CurrentProviderBatch;
@@ -894,7 +911,7 @@ const layerBase: Layer.Layer<
               new Error(`Command ${input.commandId} produced no orchestration events.`),
             );
           }
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const outcomes = yield* applyStoredEvents(storedEvents, input.commandId);
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,

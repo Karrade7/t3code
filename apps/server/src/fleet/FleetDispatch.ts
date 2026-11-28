@@ -12,6 +12,8 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import { readCaller } from "../mcp/threadAccess.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import { CurrentFleetDispatch } from "./FleetAssignmentStore.ts";
 import * as FleetService from "./FleetService.ts";
 
 const invalid = (message: string) =>
@@ -130,28 +132,40 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
     if (incarnation(attached.roles.find((role) => role.id === worker.id)!)?.threadId !== target)
       return yield* invalid("The worker attachment changed. Refresh the fleet roster.");
   }
-  const requestWake = Effect.fn("FleetDispatch.requestWake")(function* (messageId: MessageId) {
-    if (input.wakeLeader !== true) return;
-    const accepted = yield* fleets
-      .requestCompletionWake({ messageId, leaderThreadId: origin.threadId })
-      .pipe(Effect.mapError(unavailable));
-    if (!accepted)
-      return yield* invalid(
-        "The assignment was sent but its completion wake could not be registered. Read assignment history before retrying.",
-      );
-  });
-  const sendKey = `fleet:${fleet.id}:${worker.id}:${input.clientRequestId}`;
+  // The request belongs to the named worker and survives the leader's provider reconnect.
+  const key = [fleet.id, worker.id, input.clientRequestId].map(encodeURIComponent).join(":");
+  const messageId = MessageId.make(
+    workspaceStrategy === undefined ? `fleet-send:${key}` : `fleet-task:${workspaceCommandId}`,
+  );
+  const commandId = CommandId.make(
+    workspaceStrategy === undefined ? `fleet-send:${key}` : `${workspaceCommandId}:initial-message`,
+  );
+  const intent = {
+    fleetId: fleet.id,
+    workerRoleId: worker.id,
+    generation,
+    coordinatorEpoch: fleet.coordinatorEpoch,
+    commandId,
+    messageId,
+    wakeLeader: input.wakeLeader === true,
+  };
   if (workspaceStrategy === undefined) {
-    const sent = yield* orchestration.sendToThread(here, {
-      threadId: target,
-      message: input.task,
-      mode: "queue",
-      clientRequestId: sendKey,
-    });
-    yield* requestWake(sent.messageId);
-    return sent;
+    return yield* orchestration
+      .sendToThread(
+        here,
+        {
+          threadId: target,
+          message: input.task,
+          mode: "queue",
+          clientRequestId: key,
+        },
+        { commandId, messageId },
+      )
+      .pipe(
+        Effect.provideService(DispatchModeLimit, limits),
+        Effect.provideService(CurrentFleetDispatch, intent),
+      );
   }
-  const messageId = MessageId.make(`fleet-task:${workspaceCommandId}`);
   const launched = yield* launches
     .launch({
       commandId: workspaceCommandId,
@@ -171,11 +185,10 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
         attachments: [],
       },
     })
-    .pipe(Effect.mapError(unavailable));
+    .pipe(Effect.provideService(CurrentFleetDispatch, intent), Effect.mapError(unavailable));
   const run = launched.projection.runs.find((candidate) => candidate.userMessageId === messageId);
   if (run === undefined)
     return yield* invalid("The worker launch did not record an assignment run.");
-  yield* requestWake(messageId);
   return {
     threadId: target,
     link: formatThreadLink({ environmentId: origin.environmentId, threadId: target }, worker.name),

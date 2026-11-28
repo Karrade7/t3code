@@ -474,3 +474,48 @@ it.effect("only the currently attached leader may mutate, including after a rele
     assert.isTrue(reassigned?.isCurrentAttachment);
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect("checks project and current thread modes for attachments and provider briefings", () =>
+  Effect.gen(function* () {
+    const service = yield* setup;
+    const sql = yield* SqlClient.SqlClient;
+    const target = ThreadId.make("worker-chat");
+    yield* service.mutate(create);
+    yield* service.mutate(worker);
+    yield* service.mutate({
+      type: "role.attach",
+      commandId: CommandId.make("bind-leader"),
+      fleetId,
+      roleId: coordinatorRoleId,
+      expectedRevision: 2,
+      environmentId,
+      threadId,
+    });
+    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES (${target}, 'other', 'Test worker', 'codex', 'full-access', 'default', '2026-11-14', '2026-11-14', '{}')`;
+    const attach = {
+      type: "role.attach",
+      commandId: CommandId.make("bind-worker"),
+      fleetId,
+      roleId,
+      expectedRevision: 3,
+      environmentId,
+      threadId: target,
+    } as const;
+    assert.isTrue(Result.isFailure(yield* Effect.result(service.mutate(attach))));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET project_id = ${projectId} WHERE thread_id = ${target}`;
+    const asLeader = service.mutateAsLeader({ environmentId, threadId }, attach);
+    yield* sql`UPDATE orchestration_v2_projection_threads SET runtime_mode = 'approval-required' WHERE thread_id = ${threadId}`;
+    assert.isTrue(Result.isFailure(yield* Effect.result(asLeader)));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET runtime_mode = 'approval-required', interaction_mode = 'plan' WHERE thread_id = ${threadId}`;
+    yield* sql`UPDATE orchestration_v2_projection_threads SET runtime_mode = 'approval-required' WHERE thread_id = ${target}`;
+    assert.isTrue(Result.isFailure(yield* Effect.result(asLeader)));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET interaction_mode = 'plan' WHERE thread_id = ${target}`;
+    yield* asLeader;
+    const briefing = service.read({ threadId: target, forProviderTurn: true });
+    assert.isTrue((yield* briefing)?.isCurrentAttachment);
+    yield* sql`UPDATE orchestration_v2_projection_threads SET runtime_mode = 'full-access' WHERE thread_id = ${target}`;
+    assert.isNull(yield* briefing);
+  }).pipe(Effect.provide(layer)),
+);

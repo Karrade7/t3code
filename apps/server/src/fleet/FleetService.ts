@@ -3,6 +3,7 @@ import {
   FleetAssignmentsResult,
   type FleetAssignmentsInput,
   type EnvironmentId,
+  type ProjectId,
   MessageId,
   RunId,
   ThreadId,
@@ -25,6 +26,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import {
+  exceededDispatchModeLimit,
+  type DispatchModes,
+} from "../orchestration-v2/DispatchModeLimit.ts";
 import { planFleetCommand } from "./FleetCommands.ts";
 
 export class FleetService extends Context.Service<
@@ -34,6 +39,7 @@ export class FleetService extends Context.Service<
       readonly fleetId?: FleetId;
       readonly threadId?: ThreadId;
       readonly threadEnvironmentId?: EnvironmentId;
+      readonly forProviderTurn?: boolean;
     }) => Effect.Effect<FleetSnapshot | null, FleetStorageError>;
     readonly mutateAsLeader: (
       caller: ScopedThreadRef,
@@ -42,10 +48,6 @@ export class FleetService extends Context.Service<
     readonly assignments: (
       input: FleetAssignmentsInput,
     ) => Effect.Effect<FleetAssignmentsResult, FleetStorageError>;
-    readonly requestCompletionWake: (input: {
-      readonly messageId: MessageId;
-      readonly leaderThreadId: ThreadId;
-    }) => Effect.Effect<boolean, FleetStorageError>;
     readonly assignmentsAsLeader: (
       caller: ScopedThreadRef,
       input: Omit<FleetAssignmentsInput, "fleetId">,
@@ -65,6 +67,26 @@ const decodeCommand = Schema.decodeEffect(FleetMutation);
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
+
+  const threadModes = (threadId: ThreadId, projectId: ProjectId) => sql<DispatchModes>`
+    SELECT runtime_mode AS runtimeMode, interaction_mode AS interactionMode
+    FROM orchestration_v2_projection_threads
+    WHERE thread_id = ${threadId} AND project_id = ${projectId}
+      AND deleted_at IS NULL AND archived_at IS NULL
+  `;
+  const canBrief = Effect.fn("FleetService.canBrief")(function* (
+    leaderId: ThreadId,
+    targetId: ThreadId,
+    projectId: ProjectId,
+  ) {
+    const [leader] = yield* threadModes(leaderId, projectId);
+    const [target] = yield* threadModes(targetId, projectId);
+    return (
+      leader !== undefined &&
+      target !== undefined &&
+      exceededDispatchModeLimit(leader, target) === undefined
+    );
+  });
 
   const list = Effect.fn("FleetService.list")(
     function* (input: FleetListInput) {
@@ -170,18 +192,6 @@ const make = Effect.gen(function* () {
     Effect.mapError((cause) => new FleetStorageError({ operation: "read", cause })),
   );
 
-  const requestCompletionWake = Effect.fn("FleetService.requestCompletionWake")(
-    function* (input: { readonly messageId: MessageId; readonly leaderThreadId: ThreadId }) {
-      const rows = yield* sql`
-        UPDATE fleet_assignments SET wake_requested = 1
-        WHERE message_id = ${input.messageId} AND leader_thread_id = ${input.leaderThreadId}
-        RETURNING message_id
-      `;
-      return rows.length === 1;
-    },
-    Effect.mapError((cause) => new FleetStorageError({ operation: "mutate", cause })),
-  );
-
   const assignmentsAsLeader = Effect.fn("FleetService.assignmentsAsLeader")(function* (
     caller: ScopedThreadRef,
     input: Omit<FleetAssignmentsInput, "fleetId">,
@@ -209,6 +219,7 @@ const make = Effect.gen(function* () {
       readonly fleetId?: FleetId;
       readonly threadId?: ThreadId;
       readonly threadEnvironmentId?: EnvironmentId;
+      readonly forProviderTurn?: boolean;
     }) {
       if (input.fleetId === undefined && input.threadId === undefined) return null;
       const environmentId = yield* identity.getEnvironmentId;
@@ -232,6 +243,17 @@ const make = Effect.gen(function* () {
           `;
       if (rows[0] === undefined) return null;
       const fleet = yield* decodeFleet(rows[0].payload_json);
+      if (input.forProviderTurn) {
+        const [leader] = yield* sql<{ thread_id: ThreadId }>`
+          SELECT thread_id FROM fleet_current_leaders WHERE fleet_id = ${fleet.id}
+        `;
+        if (
+          !leader ||
+          input.threadId === undefined ||
+          !(yield* canBrief(leader.thread_id, input.threadId, fleet.projectId))
+        )
+          return null;
+      }
       const matchesCaller = (session: Fleet["roles"][number]["incarnations"][number]) =>
         session.environmentId === callerEnvironmentId && session.threadId === input.threadId;
       const callerRole =
@@ -329,7 +351,7 @@ const make = Effect.gen(function* () {
               command.type === "role.attach" ? command.threadId : attachment?.threadId;
             const [thread] = yield* sql<{ readonly thread_id: string }>`
           SELECT thread_id FROM orchestration_v2_projection_threads
-          WHERE thread_id = ${threadId ?? ""} AND deleted_at IS NULL AND archived_at IS NULL
+          WHERE thread_id = ${threadId ?? ""} AND project_id = ${next.projectId} AND deleted_at IS NULL AND archived_at IS NULL
         `;
             if (command.type === "role.attach" && thread === undefined)
               return yield* new FleetCommandError({
@@ -416,6 +438,13 @@ const make = Effect.gen(function* () {
               reason: "leader_required",
             });
           }
+          if (input.type === "role.attach") {
+            if (!(yield* canBrief(caller.threadId, input.threadId, snapshot.fleet.projectId)))
+              return yield* new FleetCommandError({
+                fleetId: input.fleetId,
+                reason: "thread_unavailable",
+              });
+          }
           return yield* mutate(input);
         }),
       )
@@ -430,7 +459,6 @@ const make = Effect.gen(function* () {
     list,
     assignments,
     assignmentsAsLeader,
-    requestCompletionWake,
     read,
     mutate,
     mutateAsLeader,

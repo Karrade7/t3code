@@ -1281,7 +1281,7 @@ export const layer: Layer.Layer<
       const fleetSnapshot =
         isProviderCommand(providerMessage) || goalCommand
           ? null
-          : yield* fleets.read({ threadId: projection.thread.id });
+          : yield* fleets.read({ threadId: projection.thread.id, forProviderTurn: true });
       const fleetContext = fleetSnapshot === null ? "" : renderFleetContext(fleetSnapshot);
 
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.

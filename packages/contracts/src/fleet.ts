@@ -205,7 +205,8 @@ export class FleetCommandError extends Schema.TaggedError<FleetCommandError>()(
       attachment_missing: "This role has no current chat to release.",
       attachments_present: "Release attached chats before retiring this worker or fleet.",
       wrong_environment: "A fleet can only attach chats from its own environment.",
-      thread_unavailable: "This chat is missing or archived. Choose another chat.",
+      thread_unavailable:
+        "Choose an available chat in this project within the caller’s permitted modes.",
       thread_busy:
         "Wait for this chat's active work and questions to finish before changing its attachment.",
       project_unavailable: "The project for this fleet is no longer available.",

@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   EventId,
   FleetId,
+  FleetRoleId,
   MessageId,
   RunId,
   ThreadId,
@@ -20,6 +21,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { CurrentFleetDispatch } from "./FleetAssignmentStore.ts";
 import { deliverReadyResults } from "./FleetResultDelivery.ts";
 import * as FleetService from "./FleetService.ts";
 
@@ -49,7 +51,7 @@ it.effect("holds a finished result through rollover and publishes it once to the
     const fleets = yield* FleetService.FleetService;
     yield* sql`
       INSERT INTO fleet_registry (fleet_id, project_id, revision, payload_json) VALUES ('fleet', 'project', 1,
-        '{"lifecycle":"active","roles":[{"id":"lead","kind":"coordinator","lifecycle":"active"},{"id":"work","kind":"worker","lifecycle":"active","name":"Build worker"}]}')
+        '{"coordinatorEpoch":1,"lifecycle":"active","roles":[{"id":"lead","kind":"coordinator","lifecycle":"active"},{"id":"work","currentGeneration":1,"kind":"worker","lifecycle":"active","name":"Build worker"}]}')
     `;
     yield* sql`INSERT INTO fleet_thread_bindings (thread_id, fleet_id, role_id) VALUES (${leader}, 'fleet', 'lead'), (${worker}, 'fleet', 'work')`;
     yield* sql`
@@ -64,32 +66,29 @@ it.effect("holds a finished result through rollover and publishes it once to the
       VALUES ('leader-run', ${leader}, 1, 'codex', 'completed', ${time}, '{}'),
              (${workerRun}, ${worker}, 1, 'codex', 'running', ${time}, json_object('userMessageId', ${task}))
     `;
-    yield* sink.write({
-      events: [
-        {
-          id: EventId.make("assignment-event"),
-          type: "message.updated",
-          threadId: worker,
-          runId: workerRun,
-          occurredAt: now,
-          payload: {
-            id: task,
-            threadId: worker,
-            runId: workerRun,
-            nodeId: null,
-            role: "user",
-            text: "Run the build",
-            attachments: [],
-            createdBy: "agent",
-            creationSource: "mcp",
-            senderThreadId: leader,
-            streaming: false,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-      ],
-    });
+    const assignmentEvent = {
+      id: EventId.make("assignment-event"),
+      type: "message.updated",
+      threadId: worker,
+      runId: workerRun,
+      occurredAt: now,
+      payload: {
+        id: task,
+        threadId: worker,
+        runId: workerRun,
+        nodeId: null,
+        role: "user",
+        text: "Run the build",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: leader,
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    } as const;
+    yield* sink.write({ events: [assignmentEvent] });
     yield* sql`
       INSERT INTO orchestration_v2_projection_nodes (node_id,thread_id,run_id,root_node_id,kind,status,payload_json)
       VALUES ('worker-node', ${worker}, ${workerRun}, 'worker-node', 'task', 'running', '{}')
@@ -190,12 +189,53 @@ it.effect("holds a finished result through rollover and publishes it once to the
     const later = "2026-01-02T00:00:00Z";
     yield* sql`
       INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-      VALUES (${interruptedRun}, ${worker}, 2, 'codex', 'interrupted', ${later}, '{}')
+      VALUES (${interruptedRun}, ${worker}, 2, 'codex', 'interrupted', ${later}, json_object('userMessageId', ${interruptedMessage}))
     `;
-    yield* sql`
-      INSERT INTO fleet_assignments (message_id, fleet_id, leader_thread_id, worker_thread_id, worker_run_id, worker_name, assigned_at)
-      VALUES (${interruptedMessage}, ${fleetId}, ${leader}, ${worker}, ${interruptedRun}, 'Build worker', ${later})
-    `;
+    const commandId = CommandId.make("assign-interrupted");
+    const commit = (generation: number) =>
+      sink
+        .commitCommand({
+          commandId,
+          commandType: "message.dispatch",
+          threadId: worker,
+          acceptedAt: now,
+          events: [
+            {
+              ...assignmentEvent,
+              id: EventId.make("interrupted-assignment"),
+              runId: interruptedRun,
+              payload: {
+                ...assignmentEvent.payload,
+                id: interruptedMessage,
+                runId: interruptedRun,
+                text: "",
+              },
+            },
+          ],
+          effects: [],
+        })
+        .pipe(
+          Effect.provideService(CurrentFleetDispatch, {
+            fleetId,
+            workerRoleId: FleetRoleId.make("work"),
+            coordinatorEpoch: 1,
+            generation,
+            messageId: interruptedMessage,
+            commandId,
+            wakeLeader: true,
+          }),
+        );
+    assert.isTrue(Result.isFailure(yield* Effect.result(commit(2))));
+    assert.deepEqual(
+      yield* sql`SELECT message_id FROM orchestration_v2_projection_messages WHERE message_id = ${interruptedMessage}`,
+      [],
+    );
+    yield* commit(1);
+    yield* commit(1);
+    assert.deepEqual(
+      yield* sql`SELECT wake_requested FROM fleet_assignments WHERE message_id = ${interruptedMessage}`,
+      [{ wake_requested: 1 }],
+    );
     const first = yield* readAsLeader(leader);
     assert.equal(first?.assignments[0]?.workerRunId, interruptedRun);
     assert.equal(first?.assignments[0]?.status, "interrupted");
@@ -206,18 +246,6 @@ it.effect("holds a finished result through rollover and publishes it once to the
     );
     assert.deepEqual(older, delivered);
 
-    assert.isFalse(
-      yield* fleets.requestCompletionWake({
-        messageId: interruptedMessage,
-        leaderThreadId: worker,
-      }),
-    );
-    assert.isTrue(
-      yield* fleets.requestCompletionWake({
-        messageId: interruptedMessage,
-        leaderThreadId: leader,
-      }),
-    );
     const commitWake = (threadId: ThreadId) =>
       sink.commitCommand({
         commandId: CommandId.make("wake-interrupted-worker"),
