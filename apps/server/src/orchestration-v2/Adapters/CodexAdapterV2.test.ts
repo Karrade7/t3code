@@ -77,6 +77,9 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import * as ProcessRunner from "../../processRunner.ts";
+import * as ResourceMonitorBinary from "../../resourceTelemetry/ResourceMonitorBinary.ts";
+import * as ServerConfig from "../../config.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
@@ -90,6 +93,9 @@ const isProviderAdapterEventStreamError = Schema.is(
   ProviderAdapter.ProviderAdapterEventStreamError,
 );
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeCommandFixturePids = Schema.decodeUnknownEffect(
+  Schema.Tuple([Schema.Number, Schema.Number]),
+);
 
 describe("CodexAdapterV2 context usage", () => {
   it("uses the current context rather than cumulative processed tokens", () => {
@@ -1115,6 +1121,7 @@ describe("CodexAdapterV2 process exit", () => {
   it.effect("counts the app-server as a running agent until its session closes", () => {
     let runningAgents = 0;
     const factoryLayer = CodexAdapterV2.layerAppServerClientFactory.pipe(
+      Layer.provide(Layer.mock(ResourceMonitorBinary.ResourceMonitorBinary)({})),
       Layer.provide(
         Layer.mock(PortScanner.PortDiscovery)({
           trackAgent: () => {
@@ -14182,6 +14189,126 @@ describe("codexDynamicToolOutput", () => {
 });
 
 describe("CodexAdapterV2 app-server process", () => {
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+    "reaps detached commands from the active turn when their app-server exits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const fixture = `${directory}/codex.cjs`;
+        yield* fs.writeFileString(
+          fixture,
+          `#!/usr/bin/env node
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const assignment = process.argv.find(arg => arg.startsWith('shell_environment_policy.set.T3CODE_CODEX_APP_SERVER_ID='));
+const startCommand = (id) => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', __filename], {
+  detached: true,
+  stdio: 'ignore',
+  env: {
+    ...process.env,
+    CODEX_TOOL_CALL_ID: id,
+    ...(assignment ? { T3CODE_CODEX_APP_SERVER_ID: JSON.parse(assignment.split('=')[1]) } : {}),
+  },
+});
+const current = startCommand('active-call');
+const previous = startCommand('previous-call');
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'fixture/state') {
+    process.stdout.write(JSON.stringify({ id, result: [current.pid, previous.pid] }) + '\\n');
+  } else if (method === 'fixture/exit') {
+    process.exit(0);
+  } else if (method === 'fixture/crash') {
+    process.kill(process.pid, 'SIGKILL');
+  }
+});
+`,
+        );
+        yield* fs.chmod(fixture, 0o700);
+
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const factory = yield* CodexAdapterV2.CodexAppServerClientFactory;
+        const isRunning = (pid: number) =>
+          runner
+            .run({ command: "/bin/ps", args: ["-ww", "-p", `${pid}`, "-o", "stat=,command="] })
+            .pipe(
+              Effect.map(
+                ({ stdout }) => !stdout.trimStart().startsWith("Z") && stdout.includes(fixture),
+              ),
+            );
+        const start = Effect.fnUntraced(function* (id: string) {
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const client = yield* factory
+            .open({
+              instanceId: ProviderInstanceId.make(id),
+              providerSessionId: ProviderSessionId.make(`session-${id}`),
+              threadId: ThreadId.make(`thread-${id}`),
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+              settings: { ...DEFAULT_CODEX_SETTINGS, binaryPath: fixture },
+              environment: process.env,
+              activeCommandItemIds: Effect.succeed(new Set(["active-call"])),
+            })
+            .pipe(Scope.provide(scope));
+          const [pid, previous] = yield* decodeCommandFixturePids(
+            yield* client.raw.request("fixture/state", {}),
+          );
+          yield* Effect.addFinalizer(() =>
+            Effect.forEach(
+              [pid, previous],
+              (ownedPid) =>
+                isRunning(ownedPid).pipe(
+                  Effect.andThen((running) =>
+                    Effect.sync(() => {
+                      if (running) process.kill(ownedPid, "SIGKILL");
+                    }),
+                  ),
+                  Effect.ignore,
+                ),
+              { discard: true },
+            ),
+          );
+          return { client, pid, previous, scope };
+        });
+
+        const control = yield* start("control");
+        for (const method of ["fixture/crash", "fixture/exit"]) {
+          const probe = yield* start("probe");
+          assert.isTrue(yield* isRunning(probe.pid));
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(probe.client.raw.request(method, {}))));
+          yield* Scope.close(probe.scope, Exit.void);
+          assert.isFalse(
+            yield* isRunning(probe.pid),
+            `${method} left its detached command running`,
+          );
+          assert.isTrue(yield* isRunning(probe.previous));
+          assert.isTrue(yield* isRunning(control.pid));
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            CodexAdapterV2.layerAppServerClientFactory.pipe(
+              Layer.provide([
+                ResourceMonitorBinary.layer.pipe(
+                  Layer.provide(
+                    ServerConfig.layerTest(process.cwd(), { prefix: "codex-command-cleanup-" }),
+                  ),
+                ),
+                PortScanner.layerTest,
+                Layer.succeed(
+                  ProviderEventLoggers.ProviderEventLoggers,
+                  ProviderEventLoggers.NoOpProviderEventLoggers,
+                ),
+              ]),
+            ),
+            ProcessRunner.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+  );
+
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "stops an app-server that ignores SIGTERM within its kill deadline",
     () =>

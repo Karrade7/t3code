@@ -180,8 +180,9 @@ struct ProcessTableEvent<'a, T> {
 
 #[cfg(target_os = "macos")]
 mod mac_process_identities {
-    use serde::Serialize;
-    use std::ffi::{CStr, c_char, c_void};
+    use serde::{Deserialize, Serialize};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::io::{self, Read, Write};
 
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -198,6 +199,52 @@ mod mac_process_identities {
             context: *mut c_void,
             visit: extern "C" fn(*mut c_void, i32, i32, i32, i64, *const c_char),
         ) -> i32;
+        fn t3_reap_codex_commands(
+            started_at_us: i64,
+            owner: *const c_char,
+            item_ids: *const *const c_char,
+            item_count: usize,
+        ) -> i32;
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CodexCommands {
+        started_at_ms: i64,
+        owner: String,
+        item_ids: Vec<String>,
+    }
+
+    pub fn reap_codex_commands() -> io::Result<()> {
+        let commands: CodexCommands =
+            serde_json::from_reader(io::stdin().lock().take(1024 * 1024))?;
+        let Some(started_at_us) = commands.started_at_ms.checked_mul(1000) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid launch time",
+            ));
+        };
+        let owner = CString::new(commands.owner)?;
+        let item_ids = commands
+            .item_ids
+            .into_iter()
+            .map(CString::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let pointers = item_ids.iter().map(|id| id.as_ptr()).collect::<Vec<_>>();
+        if unsafe {
+            t3_reap_codex_commands(
+                started_at_us,
+                owner.as_ptr(),
+                pointers.as_ptr(),
+                pointers.len(),
+            )
+        } != 0
+        {
+            return Err(io::Error::other(
+                "Could not safely reap orphaned Codex commands",
+            ));
+        }
+        writeln!(io::stdout().lock(), "ok")
     }
 
     extern "C" fn visit(
@@ -1088,6 +1135,14 @@ fn write_history(
 }
 
 fn main() -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--reap-codex-commands")
+    {
+        return mac_process_identities::reap_codex_commands();
+    }
+
     let mut writer = BufWriter::new(io::stdout().lock());
     write_event(
         &mut writer,
