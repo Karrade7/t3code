@@ -16,6 +16,12 @@ export const Architecture = Context.Reference<NodeJS.Architecture>(
   },
 );
 
+export function macosRustTarget(architecture: string) {
+  if (architecture === "arm64") return "aarch64-apple-darwin";
+  if (architecture === "x64") return "x86_64-apple-darwin";
+  return undefined;
+}
+
 export const KernelRelease = Context.Reference<string>(
   "@t3tools/shared/HostProcess/KernelRelease",
   {
