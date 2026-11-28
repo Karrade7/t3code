@@ -278,9 +278,7 @@ it.effect("gives a replacement chat its own worktree claim after an unfinished l
         clientRequestId: "retry",
         worktreeBase: "main",
       });
-      yield* Effect.result(
-        call.pipe(Effect.provide(launch), Effect.provide(fixture(binding).layer)),
-      );
+      yield* Effect.result(call.pipe(Effect.provide(Layer.merge(fixture(binding).layer, launch))));
     }
     assert.equal(claims.size, 2);
     assert.isDefined(messages[0]);
