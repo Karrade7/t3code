@@ -79,7 +79,6 @@ import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ResourceMonitorBinary from "../../resourceTelemetry/ResourceMonitorBinary.ts";
-import * as ServerConfig from "../../config.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
@@ -94,7 +93,7 @@ const isProviderAdapterEventStreamError = Schema.is(
 );
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeCommandFixturePids = Schema.decodeUnknownEffect(
-  Schema.Tuple([Schema.Number, Schema.Number]),
+  Schema.Tuple([Schema.Number, Schema.Number, Schema.Number]),
 );
 
 describe("CodexAdapterV2 context usage", () => {
@@ -14189,7 +14188,9 @@ describe("codexDynamicToolOutput", () => {
 });
 
 describe("CodexAdapterV2 app-server process", () => {
-  it.live.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+  // The macOS integration job builds the native helper and supplies its exact path.
+  const helperPath = process.env.T3_TEST_CODEX_CLEANUP_HELPER;
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "darwin" || !helperPath)(
     "reaps detached commands from the active turn when their app-server exits",
     () =>
       Effect.gen(function* () {
@@ -14202,21 +14203,31 @@ describe("CodexAdapterV2 app-server process", () => {
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const assignment = process.argv.find(arg => arg.startsWith('shell_environment_policy.set.T3CODE_CODEX_APP_SERVER_ID='));
-const startCommand = (id) => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', __filename], {
+if (process.argv[2] === 'timer') {
+  setTimeout(() => {}, 60000);
+  return;
+}
+if (process.argv[2] === 'parent') {
+  const child = spawn(process.execPath, [__filename, 'timer'], { detached: true, stdio: 'ignore' });
+  process.stdout.end(String(child.pid));
+  return;
+}
+const startCommand = (id, mode) => spawn(process.execPath, [__filename, mode], {
   detached: true,
-  stdio: 'ignore',
+  stdio: ['ignore', 'pipe', 'ignore'],
   env: {
     ...process.env,
     CODEX_TOOL_CALL_ID: id,
     ...(assignment ? { T3CODE_CODEX_APP_SERVER_ID: JSON.parse(assignment.split('=')[1]) } : {}),
   },
 });
-const current = startCommand('active-call');
-const previous = startCommand('previous-call');
-createInterface({ input: process.stdin }).on('line', line => {
+const current = startCommand('active-call', 'parent');
+const previous = startCommand('previous-call', 'timer');
+const childPid = new Promise(resolve => current.stdout.once('data', data => resolve(Number(data))));
+createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method } = JSON.parse(line);
   if (method === 'fixture/state') {
-    process.stdout.write(JSON.stringify({ id, result: [current.pid, previous.pid] }) + '\\n');
+    process.stdout.write(JSON.stringify({ id, result: [current.pid, previous.pid, await childPid] }) + '\\n');
   } else if (method === 'fixture/exit') {
     process.exit(0);
   } else if (method === 'fixture/crash') {
@@ -14237,7 +14248,7 @@ createInterface({ input: process.stdin }).on('line', line => {
                 ({ stdout }) => !stdout.trimStart().startsWith("Z") && stdout.includes(fixture),
               ),
             );
-        const start = Effect.fnUntraced(function* (id: string) {
+        const start = Effect.fnUntraced(function* (id: string, activeItems: string[]) {
           const scope = yield* Scope.make();
           yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
           const client = yield* factory
@@ -14248,15 +14259,15 @@ createInterface({ input: process.stdin }).on('line', line => {
               runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
               settings: { ...DEFAULT_CODEX_SETTINGS, binaryPath: fixture },
               environment: process.env,
-              activeCommandItemIds: Effect.succeed(new Set(["active-call"])),
+              activeCommandItemIds: Effect.succeed(new Set(activeItems)),
             })
             .pipe(Scope.provide(scope));
-          const [pid, previous] = yield* decodeCommandFixturePids(
+          const [pid, previous, child] = yield* decodeCommandFixturePids(
             yield* client.raw.request("fixture/state", {}),
           );
           yield* Effect.addFinalizer(() =>
             Effect.forEach(
-              [pid, previous],
+              [pid, previous, child],
               (ownedPid) =>
                 isRunning(ownedPid).pipe(
                   Effect.andThen((running) =>
@@ -14269,12 +14280,15 @@ createInterface({ input: process.stdin }).on('line', line => {
               { discard: true },
             ),
           );
-          return { client, pid, previous, scope };
+          return { client, pid, previous, child, scope };
         });
 
-        const control = yield* start("control");
         for (const method of ["fixture/crash", "fixture/exit"]) {
-          const probe = yield* start("probe");
+          const probe = yield* start("probe", ["active-call"]);
+          // This orphan has the same item ID and is newer than the probe launch.
+          const control = yield* start("control", []);
+          yield* Effect.exit(control.client.raw.request("fixture/exit", {}));
+          yield* Scope.close(control.scope, Exit.void);
           assert.isTrue(yield* isRunning(probe.pid));
           assert.isTrue(Exit.isFailure(yield* Effect.exit(probe.client.raw.request(method, {}))));
           yield* Scope.close(probe.scope, Exit.void);
@@ -14282,6 +14296,7 @@ createInterface({ input: process.stdin }).on('line', line => {
             yield* isRunning(probe.pid),
             `${method} left its detached command running`,
           );
+          assert.isFalse(yield* isRunning(probe.child), "child in its own process group survived");
           assert.isTrue(yield* isRunning(probe.previous));
           assert.isTrue(yield* isRunning(control.pid));
         }
@@ -14291,11 +14306,9 @@ createInterface({ input: process.stdin }).on('line', line => {
           Layer.mergeAll(
             CodexAdapterV2.layerAppServerClientFactory.pipe(
               Layer.provide([
-                ResourceMonitorBinary.layer.pipe(
-                  Layer.provide(
-                    ServerConfig.layerTest(process.cwd(), { prefix: "codex-command-cleanup-" }),
-                  ),
-                ),
+                Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
+                  resolve: Effect.succeed(helperPath ?? ""),
+                }),
                 PortScanner.layerTest,
                 Layer.succeed(
                   ProviderEventLoggers.ProviderEventLoggers,

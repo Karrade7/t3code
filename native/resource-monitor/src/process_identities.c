@@ -99,6 +99,26 @@ static bool read_audit_token(pid_t pid, audit_token_t *token) {
     return result == KERN_SUCCESS && count == TASK_AUDIT_TOKEN_COUNT && token->val[5] == (unsigned)pid;
 }
 
+// Walk the pre-signal snapshot: a child can start a new session before its parent dies.
+static bool in_orphan_tree(const struct kinfo_proc *row, const struct kinfo_proc *rows,
+                           size_t count, uid_t uid, int64_t started_at_us) {
+    for (size_t depth = 0; depth < count; depth++) {
+        pid_t parent = row->kp_eproc.e_ppid;
+        if (parent == 1) return true;
+        const struct kinfo_proc *ancestor = NULL;
+        for (size_t i = 0; i < count; i++) {
+            if (rows[i].kp_proc.p_pid == parent) {
+                ancestor = &rows[i];
+                break;
+            }
+        }
+        if (!ancestor || parent <= 1 || ancestor->kp_eproc.e_ucred.cr_uid != uid ||
+            process_start_us(ancestor) < started_at_us) return false;
+        row = ancestor;
+    }
+    return false;
+}
+
 int t3_reap_codex_commands(int64_t started_at_us, const char *owner, const char *const *item_ids,
                           size_t item_count) {
     int (*signal_process)(audit_token_t *, int) = dlsym(RTLD_DEFAULT, "proc_signal_with_audittoken");
@@ -123,7 +143,7 @@ int t3_reap_codex_commands(int64_t started_at_us, const char *owner, const char 
         if (pid <= 1 || pid == getpid() || row->kp_eproc.e_ucred.cr_uid != uid ||
             process_start_us(row) < started_at_us) continue;
         // Include members of an orphan's group even if the orphan still parents them.
-        bool orphaned = row->kp_eproc.e_ppid == 1;
+        bool orphaned = in_orphan_tree(row, rows, count, uid, started_at_us);
         for (size_t j = 0; j < count && !orphaned; j++) {
             orphaned = rows[j].kp_eproc.e_ppid == 1 &&
                        rows[j].kp_eproc.e_pgid == row->kp_eproc.e_pgid &&
