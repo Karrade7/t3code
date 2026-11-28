@@ -95,8 +95,7 @@ const snapshot: FleetSnapshot = {
 
 const fixture = (
   binding: FleetSnapshot,
-  findAssignment: FleetService.FleetService["Service"]["findAssignment"] = () =>
-    Effect.succeed(undefined),
+  findAssignment: FleetService.FleetService["Service"]["findAssignment"] = () => Effect.undefined,
 ) => {
   const sends: Parameters<
     OrchestratorMcpService.OrchestratorMcpService["Service"]["sendToThread"]
