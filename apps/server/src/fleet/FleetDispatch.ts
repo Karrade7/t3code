@@ -75,10 +75,6 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
   const worker = matches[0]!;
   const key = [fleet.id, worker.id, input.clientRequestId].map(encodeURIComponent).join(":");
   const messageId = MessageId.make(`fleet-send:${key}`);
-  const workspaceCommandId = CommandId.make(`fleet-prepare:${key}`);
-  const commandId = CommandId.make(
-    input.worktreeBase === undefined ? messageId : `${workspaceCommandId}:initial-message`,
-  );
   // Earlier worktree receipts named a chat generation, and queued receipts named the MCP session.
   const accepted = yield* fleets
     .findAssignment({
@@ -125,6 +121,13 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
     return yield* invalid("This fleet assignment tool supports local worker chats only.");
   const generation = current?.generation ?? (worker.incarnations.at(-1)?.generation ?? 0) + 1;
   const ownedThreadId = roleThreadId(fleet.id, worker.id, generation);
+  // A launch can commit its empty-thread claim and then lose the binding before its message commits.
+  const workspaceCommandId = CommandId.make(
+    `fleet-worktree:${ownedThreadId}:${encodeURIComponent(input.clientRequestId)}`,
+  );
+  const commandId = CommandId.make(
+    input.worktreeBase === undefined ? messageId : `${workspaceCommandId}:initial-message`,
+  );
   const target = current?.threadId ?? ownedThreadId;
   const workspaceStrategy =
     input.worktreeBase === undefined

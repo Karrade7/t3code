@@ -219,7 +219,12 @@ const make = Effect.gen(function* () {
     function* (input: AssignmentLookup) {
       const [accepted] = yield* sql<AcceptedAssignment>`
         SELECT a.message_id AS messageId, a.worker_thread_id AS threadId, a.worker_run_id AS runId,
-               r.status, json_extract(m.payload_json, '$.text') AS text,
+               r.status,
+               (SELECT json_extract(e.payload_json, '$.text') FROM orchestration_events e
+                WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+                  AND e.stream_id = a.worker_thread_id AND e.event_type = 'message.updated'
+                  AND json_extract(e.payload_json, '$.id') = a.message_id
+                ORDER BY e.sequence LIMIT 1) AS text,
                json_extract(r.payload_json, '$.workspacePreparation.baseRef') AS worktreeBase,
                a.wake_requested AS wakeRequested,
                CASE WHEN json_extract(r.payload_json, '$.workspacePreparation') IS NULL AND EXISTS
@@ -230,7 +235,6 @@ const make = Effect.gen(function* () {
         FROM fleet_assignments a
         JOIN fleet_current_leaders leader ON leader.fleet_id = a.fleet_id
         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.worker_run_id
-        LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = a.message_id
         WHERE a.fleet_id = ${input.fleetId} AND leader.thread_id = ${input.leaderThreadId}
           AND (a.message_id IN ${sql.in(input.messageIds)}
             OR (a.message_id GLOB 'message:mcp:*' AND substr(a.message_id, -length(${input.legacySendSuffix})) = ${input.legacySendSuffix}

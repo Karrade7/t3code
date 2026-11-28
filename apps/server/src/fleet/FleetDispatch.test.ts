@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   FleetId,
   FleetRoleId,
@@ -224,6 +225,66 @@ it.effect("returns both original assignments after the worker releases its chat"
       assert.equal(result.runId, runId);
       assert.deepEqual(sends, []);
     }
+  }),
+);
+
+it.effect("gives a replacement chat its own worktree claim after an unfinished launch", () =>
+  Effect.gen(function* () {
+    const claims = new Map<CommandId, ThreadId>();
+    const messages: Array<MessageId | undefined> = [];
+    const launch = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+      checkWorktreeBase: () => Effect.void,
+      launch: (input) =>
+        Effect.gen(function* () {
+          assert.isFalse(
+            claims.has(input.commandId),
+            "preparation claim belongs to the released chat",
+          );
+          claims.set(input.commandId, input.threadId!);
+          messages.push(input.initialMessage?.messageId);
+          return yield* new ThreadLaunchService.ThreadLaunchError({
+            commandId: input.commandId,
+            projectId: input.projectId,
+            operation: "dispatch-message",
+            cause: "worker released after thread metadata committed",
+          });
+        }),
+    });
+    for (const generation of [1, 2]) {
+      const binding = {
+        ...snapshot,
+        fleet: {
+          ...snapshot.fleet,
+          roles: snapshot.fleet.roles.map((role) =>
+            role.name !== "Build author"
+              ? role
+              : {
+                  ...role,
+                  currentGeneration: generation,
+                  incarnations: [
+                    {
+                      ...role.incarnations[0]!,
+                      generation,
+                      threadId: ThreadId.make(`fleet:fleet:author-role:${generation}`),
+                    },
+                  ],
+                },
+          ),
+        },
+      };
+      const call = assignFleetWork({
+        worker: "author-role",
+        task: "Continue",
+        clientRequestId: "retry",
+        worktreeBase: "main",
+      });
+      yield* Effect.result(
+        call.pipe(Effect.provide(launch), Effect.provide(fixture(binding).layer)),
+      );
+    }
+    assert.equal(claims.size, 2);
+    assert.isDefined(messages[0]);
+    assert.equal(messages[0], messages[1]);
   }),
 );
 

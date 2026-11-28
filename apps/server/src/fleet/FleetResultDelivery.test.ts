@@ -239,6 +239,29 @@ it.effect("holds a finished result through rollover and publishes it once to the
       yield* sql`SELECT wake_requested FROM fleet_assignments WHERE message_id = ${interruptedMessage}`,
       [{ wake_requested: 1 }],
     );
+    yield* sink.write({
+      events: [
+        {
+          ...assignmentEvent,
+          id: EventId.make("task-edited"),
+          runId: interruptedRun,
+          payload: {
+            ...assignmentEvent.payload,
+            runId: interruptedRun,
+            id: interruptedMessage,
+            text: "Edited queued task",
+          },
+        },
+      ],
+    });
+    const original = yield* fleets.findAssignment({
+      fleetId,
+      leaderThreadId: leader,
+      messageIds: [interruptedMessage],
+      previousWorkerThreads: [worker],
+      legacySendSuffix: ":missing",
+    });
+    assert.equal(original?.text, "");
     const first = yield* readAsLeader(leader);
     assert.equal(first?.assignments[0]?.workerRunId, interruptedRun);
     assert.equal(first?.assignments[0]?.status, "interrupted");
