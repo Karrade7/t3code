@@ -4,6 +4,7 @@ import {
   type FleetAssignmentsInput,
   type EnvironmentId,
   type ProjectId,
+  type OrchestrationV2RunStatus,
   MessageId,
   RunId,
   ThreadId,
@@ -32,6 +33,25 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import { planFleetCommand } from "./FleetCommands.ts";
 
+interface AssignmentLookup {
+  readonly fleetId: FleetId;
+  readonly leaderThreadId: ThreadId;
+  readonly messageIds: ReadonlyArray<MessageId>;
+  readonly previousWorkerThreads: ReadonlyArray<ThreadId>;
+  readonly legacySendSuffix: string;
+}
+
+interface AcceptedAssignment {
+  readonly messageId: MessageId;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly status: OrchestrationV2RunStatus | null;
+  readonly text: string | null;
+  readonly worktreeBase: string | null;
+  readonly wakeRequested: number;
+  readonly delivery: "started" | "queued";
+}
+
 export class FleetService extends Context.Service<
   FleetService,
   {
@@ -48,6 +68,9 @@ export class FleetService extends Context.Service<
     readonly assignments: (
       input: FleetAssignmentsInput,
     ) => Effect.Effect<FleetAssignmentsResult, FleetStorageError>;
+    readonly findAssignment: (
+      input: AssignmentLookup,
+    ) => Effect.Effect<AcceptedAssignment | undefined, FleetStorageError>;
     readonly assignmentsAsLeader: (
       caller: ScopedThreadRef,
       input: Omit<FleetAssignmentsInput, "fleetId">,
@@ -188,6 +211,33 @@ const make = Effect.gen(function* () {
         nextCursor:
           last === undefined ? null : { assignedAt: last.assigned_at, messageId: last.message_id },
       });
+    },
+    Effect.mapError((cause) => new FleetStorageError({ operation: "read", cause })),
+  );
+
+  const findAssignment = Effect.fn("FleetService.findAssignment")(
+    function* (input: AssignmentLookup) {
+      const [accepted] = yield* sql<AcceptedAssignment>`
+        SELECT a.message_id AS messageId, a.worker_thread_id AS threadId, a.worker_run_id AS runId,
+               r.status, json_extract(m.payload_json, '$.text') AS text,
+               json_extract(r.payload_json, '$.workspacePreparation.baseRef') AS worktreeBase,
+               a.wake_requested AS wakeRequested,
+               CASE WHEN json_extract(r.payload_json, '$.workspacePreparation') IS NULL AND EXISTS
+                 (SELECT 1 FROM orchestration_v2_projection_turn_items item WHERE item.run_id = a.worker_run_id
+                  AND item.type = 'user_message' AND json_extract(item.payload_json, '$.messageId') = a.message_id
+                  AND json_extract(item.payload_json, '$.inputIntent') = 'turn_start')
+                 THEN 'started' ELSE 'queued' END AS delivery
+        FROM fleet_assignments a
+        JOIN fleet_current_leaders leader ON leader.fleet_id = a.fleet_id
+        LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = a.worker_run_id
+        LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = a.message_id
+        WHERE a.fleet_id = ${input.fleetId} AND leader.thread_id = ${input.leaderThreadId}
+          AND (a.message_id IN (SELECT value FROM json_each(${JSON.stringify(input.messageIds)}))
+            OR (a.message_id GLOB 'message:mcp:*' AND substr(a.message_id, -length(${input.legacySendSuffix})) = ${input.legacySendSuffix}
+                AND a.worker_thread_id IN (SELECT value FROM json_each(${JSON.stringify(input.previousWorkerThreads)}))))
+        ORDER BY a.assigned_at LIMIT 1
+      `;
+      return accepted;
     },
     Effect.mapError((cause) => new FleetStorageError({ operation: "read", cause })),
   );
@@ -459,6 +509,7 @@ const make = Effect.gen(function* () {
     list,
     assignments,
     assignmentsAsLeader,
+    findAssignment,
     read,
     mutate,
     mutateAsLeader,

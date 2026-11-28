@@ -73,6 +73,51 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
         : "Several workers use that name. Pass the worker ID from the roster.",
     );
   const worker = matches[0]!;
+  const key = [fleet.id, worker.id, input.clientRequestId].map(encodeURIComponent).join(":");
+  const messageId = MessageId.make(`fleet-send:${key}`);
+  const workspaceCommandId = CommandId.make(`fleet-prepare:${key}`);
+  const commandId = CommandId.make(
+    input.worktreeBase === undefined ? messageId : `${workspaceCommandId}:initial-message`,
+  );
+  // Earlier worktree receipts named a chat generation, and queued receipts named the MCP session.
+  const accepted = yield* fleets
+    .findAssignment({
+      fleetId: fleet.id,
+      leaderThreadId: origin.threadId,
+      messageIds: [
+        messageId,
+        ...worker.incarnations.map(({ generation }) =>
+          MessageId.make(
+            `fleet-task:fleet-worktree:${roleThreadId(fleet.id, worker.id, generation)}:${encodeURIComponent(input.clientRequestId)}`,
+          ),
+        ),
+      ],
+      previousWorkerThreads: worker.incarnations.map(({ threadId }) => threadId),
+      legacySendSuffix: `:thread-send:${encodeURIComponent(`fleet:${fleet.id}:${worker.id}:${input.clientRequestId}`)}`,
+    })
+    .pipe(Effect.mapError(unavailable));
+  if (accepted !== undefined) {
+    if (
+      accepted.status === null ||
+      accepted.text !== input.task ||
+      accepted.worktreeBase !== (input.worktreeBase ?? null) ||
+      Boolean(accepted.wakeRequested) !== (input.wakeLeader === true)
+    )
+      return yield* invalid(
+        "This request ID already belongs to an assignment. Read its history or use a new request ID.",
+      );
+    return {
+      threadId: accepted.threadId,
+      messageId: accepted.messageId,
+      runId: accepted.runId,
+      link: formatThreadLink(
+        { environmentId: origin.environmentId, threadId: accepted.threadId },
+        worker.name,
+      ),
+      status: accepted.status,
+      delivery: accepted.delivery,
+    };
+  }
   if (worker.lifecycle !== "active")
     return yield* invalid(`The worker ${worker.name} is ${worker.lifecycle}.`);
   const current = incarnation(worker);
@@ -81,9 +126,6 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
   const generation = current?.generation ?? (worker.incarnations.at(-1)?.generation ?? 0) + 1;
   const ownedThreadId = roleThreadId(fleet.id, worker.id, generation);
   const target = current?.threadId ?? ownedThreadId;
-  const workspaceCommandId = CommandId.make(
-    `fleet-worktree:${ownedThreadId}:${encodeURIComponent(input.clientRequestId)}`,
-  );
   const workspaceStrategy =
     input.worktreeBase === undefined
       ? undefined
@@ -132,14 +174,6 @@ export const assignFleetWork = Effect.fn("FleetDispatch.assignFleetWork")(functi
     if (incarnation(attached.roles.find((role) => role.id === worker.id)!)?.threadId !== target)
       return yield* invalid("The worker attachment changed. Refresh the fleet roster.");
   }
-  // The request belongs to the named worker and survives the leader's provider reconnect.
-  const key = [fleet.id, worker.id, input.clientRequestId].map(encodeURIComponent).join(":");
-  const messageId = MessageId.make(
-    workspaceStrategy === undefined ? `fleet-send:${key}` : `fleet-task:${workspaceCommandId}`,
-  );
-  const commandId = CommandId.make(
-    workspaceStrategy === undefined ? `fleet-send:${key}` : `${workspaceCommandId}:initial-message`,
-  );
   const intent = {
     fleetId: fleet.id,
     workerRoleId: worker.id,

@@ -93,14 +93,18 @@ const snapshot: FleetSnapshot = {
   },
 };
 
-const fixture = (binding: FleetSnapshot) => {
+const fixture = (
+  binding: FleetSnapshot,
+  findAssignment: FleetService.FleetService["Service"]["findAssignment"] = () =>
+    Effect.succeed(undefined),
+) => {
   const sends: Parameters<
     OrchestratorMcpService.OrchestratorMcpService["Service"]["sendToThread"]
   >[1][] = [];
   const ids: string[] = [];
   const layer = Layer.mergeAll(
     Layer.succeed(McpInvocationContext.McpInvocationContext, scope),
-    Layer.mock(FleetService.FleetService)({ read: () => Effect.succeed(binding) }),
+    Layer.mock(FleetService.FleetService)({ read: () => Effect.succeed(binding), findAssignment }),
     Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: () => Effect.succeed(liveThreadShell(leader)),
@@ -174,6 +178,55 @@ it.effect("reuses the assignment receipt across leader provider sessions", () =>
     assert.equal(ids[0], ids[1]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("returns both original assignments after the worker releases its chat", () =>
+  Effect.gen(function* () {
+    const released: FleetSnapshot = {
+      ...snapshot,
+      fleet: {
+        ...snapshot.fleet,
+        roles: snapshot.fleet.roles.map((role) =>
+          role.name !== "Build author"
+            ? role
+            : {
+                ...role,
+                currentGeneration: null,
+                incarnations: role.incarnations.map((entry) => ({
+                  ...entry,
+                  releasedAt: assignedAt,
+                })),
+              },
+        ),
+      },
+    };
+    for (const worktreeBase of [undefined, "main"]) {
+      const runId = RunId.make("accepted-run");
+      const { layer, sends } = fixture(released, (input) =>
+        Effect.sync(() => {
+          assert.deepEqual(input.previousWorkerThreads, [worker]);
+          return {
+            messageId: input.messageIds[0]!,
+            threadId: worker,
+            runId,
+            status: "completed" as const,
+            text: "Continue",
+            worktreeBase: worktreeBase ?? null,
+            wakeRequested: 0,
+            delivery: "queued" as const,
+          };
+        }),
+      );
+      const result = yield* assignFleetWork({
+        worker: "author-role",
+        task: "Continue",
+        clientRequestId: "retry",
+        worktreeBase,
+      }).pipe(Effect.provide(layer));
+      assert.equal(result.runId, runId);
+      assert.deepEqual(sends, []);
+    }
+  }),
+);
 
 it.effect("refuses retired workers and requests from a former leader", () => {
   const current = fixture(snapshot);

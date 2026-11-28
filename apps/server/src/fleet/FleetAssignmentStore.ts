@@ -70,6 +70,10 @@ export const recordFleetAssignments = Effect.fn("FleetAssignments.record")(funct
             : sql`
           AND fleet.fleet_id = ${expected.fleetId}
           AND worker.role_id = ${expected.workerRoleId}
+          AND EXISTS (SELECT 1 FROM fleet_current_leaders current
+                      JOIN orchestration_v2_projection_threads t ON t.thread_id = current.thread_id
+                      WHERE current.fleet_id = fleet.fleet_id AND current.thread_id = leader.thread_id
+                        AND t.project_id = fleet.project_id)
           AND json_extract(fleet.payload_json, '$.coordinatorEpoch') = ${expected.coordinatorEpoch}
           AND json_extract(worker_role.value, '$.currentGeneration') = ${expected.generation}
           AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t

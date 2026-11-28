@@ -226,6 +226,9 @@ it.effect("holds a finished result through rollover and publishes it once to the
           }),
         );
     assert.isTrue(Result.isFailure(yield* Effect.result(commit(2))));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = ${later} WHERE thread_id = ${leader}`;
+    assert.isTrue(Result.isFailure(yield* Effect.result(commit(1))));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ${leader}`;
     assert.deepEqual(
       yield* sql`SELECT message_id FROM orchestration_v2_projection_messages WHERE message_id = ${interruptedMessage}`,
       [],
