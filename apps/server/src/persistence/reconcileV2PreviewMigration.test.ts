@@ -99,6 +99,11 @@ describe("V2 preview upgrade", () => {
         [117, "WorkflowMailSender"],
         [118, "WorkflowPools"],
         [119, "WorkflowRunSubject"],
+        [120, "FleetRegistry"],
+        [121, "FleetAssignments"],
+        [122, "FleetAssignmentHistory"],
+        [123, "FleetCompletionWakes"],
+        [124, "FleetAssignmentTaskHash"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -241,6 +246,11 @@ describe("V2 preview upgrade", () => {
         [117, "WorkflowMailSender"],
         [118, "WorkflowPools"],
         [119, "WorkflowRunSubject"],
+        [120, "FleetRegistry"],
+        [121, "FleetAssignments"],
+        [122, "FleetAssignmentHistory"],
+        [123, "FleetCompletionWakes"],
+        [124, "FleetAssignmentTaskHash"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

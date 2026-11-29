@@ -93,6 +93,7 @@ import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -116,6 +117,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import * as ProcessRunner from "../../processRunner.ts";
+import * as ResourceMonitorBinary from "../../resourceTelemetry/ResourceMonitorBinary.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -134,7 +137,9 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
+import * as CodexOrphanCommands from "../../provider/CodexOrphanCommands.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1658,6 +1663,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
+    readonly activeCommandItemIds?: Effect.Effect<ReadonlySet<string>>;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -1830,8 +1836,6 @@ function readCodexProtocolPath(value: unknown, ...path: ReadonlyArray<string>): 
   return current;
 }
 
-/** Codex sets this on every command it starts, to that command's item id. */
-const CODEX_COMMAND_ITEM_ENV = "CODEX_TOOL_CALL_ID";
 const CODEX_THREAD_ENV_CONFIG_KEY = `shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`;
 
 /**
@@ -1976,6 +1980,7 @@ export const layerAppServerClientFactory: Layer.Layer<
   | ChildProcessSpawner.ChildProcessSpawner
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
+  | ResourceMonitorBinary.ResourceMonitorBinary
 > = Layer.effect(
   CodexAppServerClientFactory,
   Effect.gen(function* () {
@@ -1983,6 +1988,9 @@ export const layerAppServerClientFactory: Layer.Layer<
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    const processRunner = yield* ProcessRunner.ProcessRunner;
+    const resourceMonitorBinary = yield* ResourceMonitorBinary.ResourceMonitorBinary;
+    const platform = yield* HostProcess.Platform;
 
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
@@ -1991,15 +1999,61 @@ export const layerAppServerClientFactory: Layer.Layer<
           ...codexAppServerEnvironment(input.environment),
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
+        // macOS Codex commands start in their own sessions and can outlive a dead app-server.
+        const owner =
+          platform === "darwin" && input.activeCommandItemIds !== undefined
+            ? yield* randomUuidV4
+            : undefined;
+        const args = codexAppServerArgs(
+          resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+        );
         const command = yield* makeCodexAppServerSpawnCommand({
           command: input.settings.binaryPath || "codex",
-          args: codexAppServerArgs(
-            resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
-          ),
+          args:
+            owner === undefined
+              ? args
+              : [
+                  ...args,
+                  "-c",
+                  `shell_environment_policy.set.${CodexOrphanCommands.CODEX_APP_SERVER_OWNER_ENV}="${owner}"`,
+                ],
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
+        // Scope finalizers run in reverse order. Let the spawner stop Codex before finding
+        // the commands from this launch, including when the session is closed deliberately.
+        let appServer: ChildProcessSpawner.ChildProcessHandle | undefined;
+        const { activeCommandItemIds } = input;
+        if (owner !== undefined && activeCommandItemIds !== undefined) {
+          const startedAtMs = yield* Clock.currentTimeMillis;
+          yield* Effect.addFinalizer(() =>
+            appServer === undefined
+              ? Effect.void
+              : appServer.isRunning.pipe(
+                  Effect.orElseSucceed(() => true),
+                  Effect.flatMap((running) =>
+                    running
+                      ? Effect.void
+                      : activeCommandItemIds.pipe(
+                          Effect.flatMap((itemIds) =>
+                            CodexOrphanCommands.reap(processRunner, resourceMonitorBinary, {
+                              owner,
+                              startedAtMs,
+                              itemIds,
+                            }),
+                          ),
+                        ),
+                  ),
+                ),
+          );
+        }
         const handle = yield* spawner.spawn(command).pipe(
+          Effect.tap((spawned) =>
+            Effect.sync(() => {
+              appServer = spawned;
+            }),
+          ),
+          Effect.uninterruptible,
           Effect.provideService(Scope.Scope, scope),
           Effect.mapError(
             (cause) =>
@@ -2033,7 +2087,7 @@ export const layerAppServerClientFactory: Layer.Layer<
       }),
     });
   }),
-);
+).pipe(Layer.provide(ProcessRunner.layer));
 
 export type CodexAdapterV2DriverEnv =
   | CodexAppServerClientFactory
@@ -2147,6 +2201,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
         const scope = yield* Scope.Scope;
+        const activeTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
+        // Retain settled contexts so late background command events still project.
+        const settledTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
+        const runningCommandItemsByTurn = yield* Ref.make(
+          new Map<string, Map<string, TrackedRunningCommandItem>>(),
+        );
+        const activeCommandItemIds = Effect.gen(function* () {
+          const active = yield* Ref.get(activeTurns);
+          const settled = yield* Ref.get(settledTurns);
+          const running = yield* Ref.get(runningCommandItemsByTurn);
+          return new Set(
+            [...running].flatMap(([turnId, items]) =>
+              active.has(turnId) && !settled.has(turnId) ? [...items.keys()] : [],
+            ),
+          );
+        });
         const resolvedRuntime =
           adapterOptions.resolveRuntime === undefined
             ? undefined
@@ -2167,6 +2237,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           runtimePolicy: input.runtimePolicy,
           settings: resolvedRuntime?.config ?? adapterOptions.settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          activeCommandItemIds,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(
@@ -2348,7 +2419,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const limitedTurnItems = yield* Ref.make(
           new Map<ProviderThreadId, Extract<OrchestrationV2TurnItem, { type: "error" }>>(),
         );
-        const activeTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
         // Codex reports MCP startup on thread start, usually before the turn context exists.
         const mcpStartupFailures = new Map<string, Map<string, CodexMcpStartupFailure>>();
         // By server name: the shared app-server signs a server in for every thread at once.
@@ -2458,11 +2528,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           sessionApprovals.set(nativeThreadId, { runtimeMode, kinds });
           return kinds;
         };
-        /** Retain settled contexts while background commands run so late item events still project. */
-        const settledTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
-        const runningCommandItemsByTurn = yield* Ref.make(
-          new Map<string, Map<string, TrackedRunningCommandItem>>(),
-        );
         const runningDynamicToolsByTurn = yield* Ref.make(
           new Map<string, Map<string, CodexDynamicToolItem>>(),
         );
@@ -2471,7 +2536,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const userStoppedCommandItemIds = yield* Ref.make(new Set<string>());
         if (adapterOptions.watchCommandStops !== undefined) {
           yield* adapterOptions.watchCommandStops({
-            variable: CODEX_COMMAND_ITEM_ENV,
+            variable: CodexOrphanCommands.CODEX_COMMAND_ITEM_ENV,
             onStop: Effect.fn("CodexAdapterV2.onCommandStop")(function* (itemId) {
               const running = yield* Ref.get(runningCommandItemsByTurn);
               if (![...running.values()].some((items) => items.has(itemId))) return;
